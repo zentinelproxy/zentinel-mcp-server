@@ -1,0 +1,27 @@
+[package]
+name = "zentinel-mcp-server"
+version = "0.1.0"
+edition = "2021"
+description = "An MCP server for systems that do not speak MCP, built to run behind a Zentinel MCP route"
+license = "Apache-2.0"
+repository = "https://github.com/zentinelproxy/zentinel-mcp-server"
+keywords = ["zentinel", "mcp", "model-context-protocol", "gateway"]
+categories = ["network-programming", "web-programming::http-server"]
+readme = "README.md"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
+clap = { version = "4", features = ["derive"] }
+kdl = "6.7"
+percent-encoding = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1.52", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "fs"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+url = "2"
+
+[dev-dependencies]
+tempfile = "3"

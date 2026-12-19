@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  # The Zentinel release the integration tests run behind. Bump both
+  # together; the checksum is the linux-amd64 line of the release's
+  # checksums.txt.
+  ZENTINEL_RELEASE: "26.12_18"
+  ZENTINEL_SHA256: "e1b4fbacb74eb0d640baf784a9e8d2d8daa9cf0c38ca8cf1f33ca1aaae7c6190"
+
+jobs:
+  fmt:
+    name: Formatting
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-clippy-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-clippy-
+      - run: cargo clippy --all-targets -- -D warnings
+
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-test-
+      - name: Install Zentinel ${{ env.ZENTINEL_RELEASE }}
+        run: |
+          archive="zentinel-${ZENTINEL_RELEASE}-linux-amd64.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/zentinelproxy/zentinel/releases/download/${ZENTINEL_RELEASE}/${archive}"
+          echo "${ZENTINEL_SHA256}  $RUNNER_TEMP/$archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/zentinel"
+          tar xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/zentinel"
+          bin=$(find "$RUNNER_TEMP/zentinel" -name zentinel -type f | head -1)
+          "$bin" --version
+          echo "ZENTINEL_BIN=$bin" >> "$GITHUB_ENV"
+      - name: Test
+        env:
+          # Fail, rather than skip, the tests that run behind Zentinel.
+          ZENTINEL_REQUIRED: "1"
+        run: cargo test --all-targets
