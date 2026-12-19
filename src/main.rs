@@ -24,7 +24,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Check the configuration, resolving its secrets, and exit.
+    /// Check the configuration, its secrets and its queries, and exit.
     Check,
 }
 
@@ -39,6 +39,8 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let config = Config::load(&cli.config)?;
+    let server = Arc::new(Server::new(&config)?);
+    server.verify().await?;
     if let Some(Command::Check) = cli.command {
         println!(
             "{}: {} tools from {} sources",
@@ -49,7 +51,6 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let server = Arc::new(Server::new(&config)?);
     let app = router(server, &config.server.path, config.server.max_request_bytes);
     let listener = tokio::net::TcpListener::bind(config.server.listen)
         .await

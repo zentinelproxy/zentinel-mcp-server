@@ -9,12 +9,15 @@
 //! runtime: the tool surface a model sees is exactly the one written here.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use kdl::{KdlDocument, KdlNode, KdlValue};
+use tokio_postgres::config::{Host, SslMode};
 use url::Url;
+
+use crate::query::{self, Dialect, Query};
 
 /// A configuration that could not be used, with where it went wrong.
 #[derive(Debug, thiserror::Error)]
@@ -50,6 +53,45 @@ pub struct ServerConfig {
 #[derive(Debug, Clone)]
 pub enum Source {
     Http(HttpSource),
+    Sql(SqlSource),
+}
+
+/// A database queried over SQL.
+#[derive(Debug, Clone)]
+pub struct SqlSource {
+    pub database: Database,
+    /// How long one tool call may take, waiting for a slot included.
+    pub timeout: Duration,
+    /// Most rows returned; a longer result is cut off and marked as such.
+    pub max_rows: usize,
+    /// Largest result returned; a larger one fails the call.
+    pub max_response_bytes: usize,
+    /// Calls to this source in flight at once, and so connections open.
+    pub max_concurrent: usize,
+}
+
+/// The database behind a `sql` source.
+#[derive(Debug, Clone)]
+pub enum Database {
+    Postgres {
+        /// `Debug` on this type leaves the password out.
+        connection: Box<tokio_postgres::Config>,
+        /// The only certificate authorities trusted, instead of the public
+        /// ones.
+        ca_file: Option<PathBuf>,
+    },
+    Sqlite {
+        path: PathBuf,
+    },
+}
+
+impl Database {
+    fn dialect(&self) -> Dialect {
+        match self {
+            Self::Postgres { .. } => Dialect::Postgres,
+            Self::Sqlite { .. } => Dialect::Sqlite,
+        }
+    }
 }
 
 /// A source reached over HTTP.
@@ -87,10 +129,21 @@ pub struct Tool {
     pub name: String,
     pub description: String,
     pub source: String,
-    pub method: Method,
-    /// Path template under the source's base URL, with `{argument}` slots.
-    pub path: String,
+    pub action: Action,
     pub arguments: Vec<Argument>,
+}
+
+/// What a tool does at its source.
+#[derive(Debug, Clone)]
+pub enum Action {
+    /// One request to an `http` source.
+    Request {
+        method: Method,
+        /// Path template under the source's base URL, with `{argument}` slots.
+        path: String,
+    },
+    /// One query to a `sql` source.
+    Query(Query),
 }
 
 /// HTTP methods a tool may use.
@@ -149,12 +202,14 @@ impl ArgType {
     }
 }
 
-/// Where in the HTTP request an argument goes.
+/// Where an argument goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Location {
     Path,
     Query,
     Body,
+    /// Bound to a parameter of a `sql` tool's query.
+    Parameter,
 }
 
 /// Header names whose value is a credential, and so may not be written in
@@ -203,7 +258,7 @@ impl Config {
 
         let mut server = None;
         let mut sources = BTreeMap::new();
-        let mut tools: Vec<Tool> = Vec::new();
+        let mut tool_nodes = Vec::new();
 
         for node in doc.nodes() {
             match node.name().value() {
@@ -219,26 +274,24 @@ impl Config {
                         return err(format!("source \"{name}\" is declared more than once"));
                     }
                 }
-                "tool" => tools.push(parse_tool(node)?),
+                "tool" => tool_nodes.push(node),
                 other => return err(format!("unknown top-level node `{other}`")),
             }
         }
 
         let server = server.ok_or_else(|| ConfigError("a `server` block is required".into()))?;
-        if tools.is_empty() {
+        if tool_nodes.is_empty() {
             return err("no tools are declared");
         }
-        let mut names = BTreeSet::new();
-        for tool in &tools {
-            if !names.insert(tool.name.as_str()) {
+        // After every source is known: what a tool takes depends on its
+        // source's type.
+        let mut tools: Vec<Tool> = Vec::new();
+        for node in tool_nodes {
+            let tool = parse_tool(node, &sources)?;
+            if tools.iter().any(|t| t.name == tool.name) {
                 return err(format!("tool \"{}\" is declared more than once", tool.name));
             }
-            if !sources.contains_key(&tool.source) {
-                return err(format!(
-                    "tool \"{}\" names source \"{}\", which is not declared",
-                    tool.name, tool.source
-                ));
-            }
+            tools.push(tool);
         }
         Ok(Config {
             server,
@@ -429,7 +482,12 @@ fn parse_source(node: &KdlNode, base: &Path) -> Result<(String, Source), ConfigE
         .ok_or_else(|| ConfigError(format!("{what}: `type` is required")))?;
     let source = match kind.as_str() {
         "http" => Source::Http(parse_http_source(&r, &what, base)?),
-        other => return err(format!("{what}: unknown type \"{other}\" (known: http)")),
+        "sql" => Source::Sql(parse_sql_source(&r, &what, base)?),
+        other => {
+            return err(format!(
+                "{what}: unknown type \"{other}\" (known: http, sql)"
+            ))
+        }
     };
     r.finish()?;
     Ok((name, source))
@@ -504,6 +562,154 @@ fn parse_http_source(r: &Reader, what: &str, base: &Path) -> Result<HttpSource, 
     })
 }
 
+fn parse_sql_source(r: &Reader, what: &str, base: &Path) -> Result<SqlSource, ConfigError> {
+    let mut postgres = None;
+    let mut sqlite = None;
+    let mut ca_file = None;
+    let mut timeout = Duration::from_secs(10);
+    let mut max_rows = 100;
+    let mut max_response_bytes = 1024 * 1024;
+    let mut max_concurrent = 8;
+    let mut seen = BTreeSet::new();
+    for child in r.children() {
+        let key = child.name().value();
+        if !seen.insert(key) {
+            return err(format!("{what} > `{key}` is given more than once"));
+        }
+        let mut c = leaf(child, what);
+        c.no_children()?;
+        let ctx = format!("{what} > `{key}`");
+        match key {
+            "postgres" => postgres = Some(parse_postgres(&mut c, &ctx, base)?),
+            "sqlite" => sqlite = Some(resolve(base, &c.string_arg()?)),
+            "ca-file" => ca_file = Some(resolve(base, &c.string_arg()?)),
+            "timeout-ms" => {
+                timeout = Duration::from_millis(positive(c.uint_arg()?, &ctx)? as u64);
+            }
+            "max-rows" => {
+                max_rows = positive(c.uint_arg()?, &ctx)?;
+                if max_rows > 1_000_000 {
+                    return err(format!("{ctx} may be at most 1000000"));
+                }
+            }
+            "max-response-bytes" => max_response_bytes = positive(c.uint_arg()?, &ctx)?,
+            "max-concurrent" => max_concurrent = positive(c.uint_arg()?, &ctx)?,
+            other => return err(format!("unknown setting {what} > `{other}`")),
+        }
+        c.finish()?;
+    }
+    let database = match (postgres, sqlite) {
+        (Some(connection), None) => {
+            if ca_file.is_some() && connection.get_ssl_mode() != SslMode::Require {
+                return err(format!(
+                    "{what} > `ca-file` is given, but this connection does not use TLS; \
+                     add `sslmode=require` to the URL"
+                ));
+            }
+            Database::Postgres {
+                connection,
+                ca_file,
+            }
+        }
+        (None, Some(path)) => {
+            if ca_file.is_some() {
+                return err(format!("{what} > `ca-file` goes with `postgres`"));
+            }
+            Database::Sqlite { path }
+        }
+        _ => {
+            return err(format!(
+                "{what}: give exactly one of `postgres` or `sqlite`"
+            ))
+        }
+    };
+    Ok(SqlSource {
+        database,
+        timeout,
+        max_rows,
+        max_response_bytes,
+        max_concurrent,
+    })
+}
+
+/// `postgres env="VAR"` or `postgres file="/path"`: a connection URL, which
+/// holds the password and so is never written in the configuration.
+fn parse_postgres(
+    c: &mut Reader,
+    ctx: &str,
+    base: &Path,
+) -> Result<Box<tokio_postgres::Config>, ConfigError> {
+    if !c.args().is_empty() {
+        return err(format!(
+            "{ctx}: the connection URL holds a credential and may not be written in the \
+             configuration; use env=\"VAR\" or file=\"/path\""
+        ));
+    }
+    let env = c.string_prop("env")?;
+    let file = c.string_prop("file")?;
+    let Some(url) = secret(env, file, ctx, base)? else {
+        return err(format!("{ctx}: give exactly one of `env` or `file`"));
+    };
+    // The parser's error is left out, since it can quote part of the URL.
+    let mut connection: tokio_postgres::Config = url.parse().map_err(|_| {
+        ConfigError(format!(
+            "{ctx}: not a valid connection URL (postgres://user:password@host/database; \
+             sslmode is disable or require)"
+        ))
+    })?;
+    if connection.get_hosts().is_empty() {
+        return err(format!("{ctx}: the connection URL names no host"));
+    }
+    // `prefer`, the default, would fall back to an unencrypted connection
+    // whenever the other side says it has no TLS. Off this machine TLS is
+    // required unless the URL says `sslmode=disable`.
+    if connection.get_ssl_mode() == SslMode::Prefer {
+        connection.ssl_mode(if is_local(&connection) {
+            SslMode::Disable
+        } else {
+            SslMode::Require
+        });
+    }
+    if connection.get_application_name().is_none() {
+        connection.application_name("zentinel-mcp-server");
+    }
+    Ok(Box::new(connection))
+}
+
+/// Whether every address a connection may use is on this machine.
+fn is_local(connection: &tokio_postgres::Config) -> bool {
+    connection.get_hostaddrs().iter().all(|a| a.is_loopback())
+        && connection.get_hosts().iter().all(|h| match h {
+            Host::Tcp(name) => {
+                name == "localhost" || name.parse::<IpAddr>().is_ok_and(|a| a.is_loopback())
+            }
+            #[cfg(unix)]
+            Host::Unix(_) => true,
+        })
+}
+
+/// A secret from an environment variable or a file; `None` unless exactly one
+/// of them is given.
+fn secret(
+    env: Option<String>,
+    file: Option<String>,
+    ctx: &str,
+    base: &Path,
+) -> Result<Option<String>, ConfigError> {
+    match (env, file) {
+        (Some(var), None) => std::env::var(&var)
+            .map(Some)
+            .map_err(|_| ConfigError(format!("{ctx}: environment variable {var} is not set"))),
+        (None, Some(path)) => {
+            let path = resolve(base, &path);
+            let v = std::fs::read_to_string(&path)
+                .map_err(|e| ConfigError(format!("{ctx}: cannot read {}: {e}", path.display())))?;
+            Ok(Some(v.trim_end_matches(['\r', '\n']).to_string()))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// `header "Name" value="..."`, `env="VAR"` or `file="/path"`, with an
 /// optional `prefix` for the latter two (`prefix="Bearer "`).
 fn parse_header(c: &mut Reader, what: &str, base: &Path) -> Result<Header, ConfigError> {
@@ -533,22 +739,14 @@ fn parse_header(c: &mut Reader, what: &str, base: &Path) -> Result<Header, Confi
             }
             v
         }
-        (None, Some(var), None) => {
-            let v = std::env::var(&var).map_err(|_| {
-                ConfigError(format!("{ctx}: environment variable {var} is not set"))
-            })?;
-            format!("{}{}", prefix.unwrap_or_default(), v)
-        }
-        (None, None, Some(path)) => {
-            let path = resolve(base, &path);
-            let v = std::fs::read_to_string(&path)
-                .map_err(|e| ConfigError(format!("{ctx}: cannot read {}: {e}", path.display())))?;
-            format!(
-                "{}{}",
-                prefix.unwrap_or_default(),
-                v.trim_end_matches(['\r', '\n'])
-            )
-        }
+        (None, env, file) => match secret(env, file, &ctx, base)? {
+            Some(v) => format!("{}{v}", prefix.unwrap_or_default()),
+            None => {
+                return err(format!(
+                    "{ctx}: give exactly one of `value`, `env` or `file`"
+                ))
+            }
+        },
         _ => {
             return err(format!(
                 "{ctx}: give exactly one of `value`, `env` or `file`"
@@ -570,7 +768,7 @@ fn resolve(base: &Path, path: &str) -> PathBuf {
     }
 }
 
-fn parse_tool(node: &KdlNode) -> Result<Tool, ConfigError> {
+fn parse_tool(node: &KdlNode, sources: &BTreeMap<String, Source>) -> Result<Tool, ConfigError> {
     let mut r = Reader::new(node, "`tool`");
     let name = r.string_arg()?;
     if !valid_tool_name(&name) {
@@ -583,10 +781,20 @@ fn parse_tool(node: &KdlNode) -> Result<Tool, ConfigError> {
     let source = r
         .string_prop("source")?
         .ok_or_else(|| ConfigError(format!("{what}: `source` is required")))?;
+    let dialect = match sources.get(&source) {
+        Some(Source::Http(_)) => None,
+        Some(Source::Sql(s)) => Some(s.database.dialect()),
+        None => {
+            return err(format!(
+                "{what} names source \"{source}\", which is not declared"
+            ))
+        }
+    };
 
     let mut description = None;
     let mut method = None;
     let mut path = None;
+    let mut sql = None;
     let mut arguments: Vec<Argument> = Vec::new();
     let mut seen = BTreeSet::new();
     for child in r.children() {
@@ -604,7 +812,7 @@ fn parse_tool(node: &KdlNode) -> Result<Tool, ConfigError> {
                 }
                 description = Some(d);
             }
-            "method" => {
+            "method" if dialect.is_none() => {
                 let m = c.string_arg()?;
                 method = Some(match m.as_str() {
                     "GET" => Method::Get,
@@ -615,7 +823,7 @@ fn parse_tool(node: &KdlNode) -> Result<Tool, ConfigError> {
                     _ => return err(format!("{what} > `method`: \"{m}\" is not a method")),
                 });
             }
-            "path" => {
+            "path" if dialect.is_none() => {
                 let p = c.string_arg()?;
                 if !p.starts_with('/') {
                     return err(format!("{what} > `path` must start with `/`"));
@@ -627,8 +835,13 @@ fn parse_tool(node: &KdlNode) -> Result<Tool, ConfigError> {
                 }
                 path = Some(p);
             }
+            "query" if dialect.is_some() => sql = Some(c.string_arg()?),
+            "method" | "path" => {
+                return err(format!("{what} > `{key}` goes with an http source"));
+            }
+            "query" => return err(format!("{what} > `query` goes with a sql source")),
             "argument" => {
-                let arg = parse_argument(&mut c, &what)?;
+                let arg = parse_argument(&mut c, &what, dialect.is_some())?;
                 if arguments.iter().any(|a| a.name == arg.name) {
                     return err(format!(
                         "{what}: argument \"{}\" is declared twice",
@@ -645,6 +858,25 @@ fn parse_tool(node: &KdlNode) -> Result<Tool, ConfigError> {
 
     let description =
         description.ok_or_else(|| ConfigError(format!("{what} > `description` is required")))?;
+    let action = match dialect {
+        None => request_action(&what, method, path, &arguments)?,
+        Some(dialect) => query_action(&what, sql, dialect, &arguments)?,
+    };
+    Ok(Tool {
+        name,
+        description,
+        source,
+        action,
+        arguments,
+    })
+}
+
+fn request_action(
+    what: &str,
+    method: Option<Method>,
+    path: Option<String>,
+    arguments: &[Argument],
+) -> Result<Action, ConfigError> {
     let method = method.ok_or_else(|| ConfigError(format!("{what} > `method` is required")))?;
     let path = path.ok_or_else(|| ConfigError(format!("{what} > `path` is required")))?;
 
@@ -666,7 +898,7 @@ fn parse_tool(node: &KdlNode) -> Result<Tool, ConfigError> {
             }
         }
     }
-    for a in &arguments {
+    for a in arguments {
         if a.location == Location::Path && !slots.contains(&a.name) {
             return err(format!(
                 "{what}: path argument \"{}\" has no `{{{}}}` in the path",
@@ -680,18 +912,39 @@ fn parse_tool(node: &KdlNode) -> Result<Tool, ConfigError> {
             ));
         }
     }
-
-    Ok(Tool {
-        name,
-        description,
-        source,
-        method,
-        path,
-        arguments,
-    })
+    Ok(Action::Request { method, path })
 }
 
-fn parse_argument(c: &mut Reader, what: &str) -> Result<Argument, ConfigError> {
+/// The query's `:name` parameters and the declared arguments must be the same
+/// set.
+fn query_action(
+    what: &str,
+    sql: Option<String>,
+    dialect: Dialect,
+    arguments: &[Argument],
+) -> Result<Action, ConfigError> {
+    let sql = sql.ok_or_else(|| ConfigError(format!("{what} > `query` is required")))?;
+    let query =
+        query::parse(&sql, dialect).map_err(|e| ConfigError(format!("{what} > `query`: {e}")))?;
+    for p in &query.parameters {
+        if !arguments.iter().any(|a| &a.name == p) {
+            return err(format!(
+                "{what}: `:{p}` in the query is not a declared argument"
+            ));
+        }
+    }
+    for a in arguments {
+        if !query.parameters.contains(&a.name) {
+            return err(format!(
+                "{what}: argument \"{}\" has no `:{}` in the query",
+                a.name, a.name
+            ));
+        }
+    }
+    Ok(Action::Query(query))
+}
+
+fn parse_argument(c: &mut Reader, what: &str, sql: bool) -> Result<Argument, ConfigError> {
     let name = c.string_arg()?;
     if !valid_argument_name(&name) {
         return err(format!(
@@ -712,6 +965,8 @@ fn parse_argument(c: &mut Reader, what: &str) -> Result<Argument, ConfigError> {
         None => return err(format!("{ctx}: `type` is required")),
     };
     let location = match c.string_prop("in")?.as_deref() {
+        None if sql => Location::Parameter,
+        Some(_) if sql => return err(format!("{ctx}: `in` goes with an http source")),
         Some("path") => Location::Path,
         Some("query") => Location::Query,
         Some("body") => Location::Body,
@@ -774,6 +1029,13 @@ tool "get_item" source="api" {
         Config::parse(text, Path::new("."))
     }
 
+    fn http(c: &Config) -> &HttpSource {
+        match &c.sources["api"] {
+            Source::Http(s) => s,
+            other => panic!("{other:?}"),
+        }
+    }
+
     fn refused(text: &str) -> String {
         parse(text).expect_err("should be refused").to_string()
     }
@@ -783,12 +1045,18 @@ tool "get_item" source="api" {
         let c = parse(BASE).unwrap();
         assert_eq!(c.server.path, "/mcp");
         assert_eq!(c.server.max_request_bytes, 1024 * 1024);
-        let Source::Http(s) = &c.sources["api"];
+        let s = http(&c);
         assert_eq!(s.base_url.as_str(), "http://127.0.0.1:9/v1");
         assert_eq!(s.timeout, Duration::from_secs(10));
         let t = &c.tools[0];
         assert_eq!(t.name, "get_item");
-        assert_eq!(t.method, Method::Get);
+        assert!(matches!(
+            t.action,
+            Action::Request {
+                method: Method::Get,
+                ..
+            }
+        ));
         assert_eq!(t.arguments.len(), 2);
         assert!(t.arguments[0].required);
         assert_eq!(t.arguments[1].location, Location::Query);
@@ -818,7 +1086,7 @@ tool "get_item" source="api" {
         assert_eq!(c.server.path, "/tools");
         assert_eq!(c.server.name, "inventory");
         assert_eq!(c.server.max_request_bytes, 2048);
-        let Source::Http(s) = &c.sources["api"];
+        let s = http(&c);
         assert_eq!(s.timeout, Duration::from_millis(1500));
         assert_eq!(s.max_response_bytes, 4096);
         assert_eq!(s.max_concurrent, 3);
@@ -865,7 +1133,7 @@ tool "get_item" source="api" {
     header "Authorization" file="token" prefix="Bearer ""#,
         );
         let c = Config::parse(&text, dir.path()).unwrap();
-        let Source::Http(s) = &c.sources["api"];
+        let s = http(&c);
         assert_eq!(s.headers[0].value, "Bearer s3cret");
         assert!(!format!("{:?}", s.headers[0]).contains("s3cret"));
     }
@@ -934,5 +1202,144 @@ tool "get_item" source="api" {
         assert!(path_slots("/a/x}").is_err());
         assert!(path_slots("/a/{x}/{x}").is_err());
         assert!(path_slots("/a/{}").is_err());
+    }
+
+    const SQL: &str = r#"
+server { listen "127.0.0.1:0" }
+source "db" type="sql" {
+    sqlite "shop.db"
+}
+tool "orders" source="db" {
+    description "Orders of a customer."
+    query "SELECT id FROM orders WHERE customer = :customer"
+    argument "customer" type="integer" required=#true
+}
+"#;
+
+    /// `SQL` against PostgreSQL, with `url` read from a file.
+    fn postgres(url: &str, extra: &str) -> Result<tokio_postgres::Config, ConfigError> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("url"), format!("{url}\n")).unwrap();
+        let text = SQL.replace(
+            r#"sqlite "shop.db""#,
+            &format!("postgres file=\"url\"\n{extra}"),
+        );
+        let c = Config::parse(&text, dir.path())?;
+        match &c.sources["db"] {
+            Source::Sql(SqlSource {
+                database: Database::Postgres { connection, .. },
+                ..
+            }) => Ok((**connection).clone()),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_sql_source_reads_back() {
+        let sql = |c: &Config| match &c.sources["db"] {
+            Source::Sql(s) => s.clone(),
+            other => panic!("{other:?}"),
+        };
+        let c = Config::parse(SQL, Path::new("/etc/mcp")).unwrap();
+        let s = sql(&c);
+        assert!(
+            matches!(&s.database, Database::Sqlite { path } if path == Path::new("/etc/mcp/shop.db"))
+        );
+        assert_eq!(
+            (s.max_rows, s.max_response_bytes, s.max_concurrent),
+            (100, 1024 * 1024, 8)
+        );
+        let Action::Query(q) = &c.tools[0].action else {
+            panic!("{:?}", c.tools[0])
+        };
+        assert_eq!(q.sql, "SELECT id FROM orders WHERE customer = ?1");
+        assert_eq!(q.parameters, ["customer"]);
+
+        let c = parse(&SQL.replace(
+            r#"sqlite "shop.db""#,
+            "sqlite \"shop.db\"\n timeout-ms 7\n max-rows 8\n max-response-bytes 9\n max-concurrent 10",
+        ))
+        .unwrap();
+        let s = sql(&c);
+        assert_eq!(s.timeout, Duration::from_millis(7));
+        assert_eq!(
+            (s.max_rows, s.max_response_bytes, s.max_concurrent),
+            (8, 9, 10)
+        );
+    }
+
+    #[test]
+    fn a_connection_url_comes_from_the_environment_or_a_file() {
+        let text = SQL.replace(
+            r#"sqlite "shop.db""#,
+            r#"postgres "postgres://u:hunter2@h/d""#,
+        );
+        let e = refused(&text);
+        assert!(e.contains("credential") && !e.contains("hunter2"), "{e}");
+
+        let c = postgres("postgres://u:hunter2@db.example/d", "").unwrap();
+        assert!(!format!("{c:?}").contains("hunter2"));
+        let e = postgres("postgres://u:hunter2@h/d?hunter2=1", "")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("not a valid") && !e.contains("hunter2"), "{e}");
+        assert!(postgres("postgres:///d", "").is_err());
+    }
+
+    #[test]
+    fn tls_is_required_off_this_machine_unless_disabled() {
+        let mode = |url: &str| postgres(url, "").unwrap().get_ssl_mode();
+        for (url, expected) in [
+            ("postgres://u@db.example/d", SslMode::Require),
+            ("postgres://u@10.0.0.1/d?sslmode=prefer", SslMode::Require),
+            ("postgres://u@localhost,db.example/d", SslMode::Require),
+            (
+                "postgres://u@localhost/d?hostaddr=10.0.0.1",
+                SslMode::Require,
+            ),
+            (
+                "postgres://u@db.example/d?sslmode=disable",
+                SslMode::Disable,
+            ),
+            ("postgres://u@localhost/d", SslMode::Disable),
+            ("postgres://u@127.0.0.1/d", SslMode::Disable),
+            ("postgres://u@localhost/d?sslmode=require", SslMode::Require),
+        ] {
+            assert_eq!(mode(url), expected, "{url}");
+        }
+        let e = postgres("postgres://u@localhost/d", "ca-file \"ca.pem\"").unwrap_err();
+        assert!(e.to_string().contains("does not use TLS"), "{e}");
+    }
+
+    #[test]
+    fn a_sql_source_names_one_database() {
+        assert!(refused(&SQL.replace(r#"sqlite "shop.db""#, "")).contains("exactly one"));
+        assert!(
+            refused(&SQL.replace(r#"sqlite "shop.db""#, r#"sqlite "shop.db"; ca-file "x""#))
+                .contains("goes with `postgres`")
+        );
+        assert!(refused(&SQL.replace("sqlite", "sqllite")).contains("sqllite"));
+    }
+
+    #[test]
+    fn query_parameters_and_arguments_must_agree() {
+        assert!(refused(&SQL.replace(":customer", ":custmer")).contains("not a declared argument"));
+        assert!(refused(&SQL.replace(":customer", "1")).contains("has no `:customer`"));
+        assert!(
+            refused(&SQL.replace("SELECT id FROM orders WHERE", "DELETE FROM orders WHERE"))
+                .contains("must be a SELECT")
+        );
+    }
+
+    #[test]
+    fn settings_of_the_other_source_type_are_refused() {
+        assert!(refused(&SQL.replace("query \"", "path \"")).contains("http source"));
+        assert!(
+            refused(&SQL.replace("required=#true", "in=\"path\" required=#true"))
+                .contains("http source")
+        );
+        assert!(
+            refused(&BASE.replace(r#"method "GET""#, r#"query "SELECT 1""#)).contains("sql source")
+        );
     }
 }

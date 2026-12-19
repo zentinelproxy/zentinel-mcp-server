@@ -117,15 +117,17 @@ pub fn as_text(v: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Location, Method};
+    use crate::config::{Action, Location, Method};
 
     fn tool() -> Tool {
         Tool {
             name: "t".into(),
             description: "d".into(),
             source: "s".into(),
-            method: Method::Post,
-            path: "/x/{id}".into(),
+            action: Action::Request {
+                method: Method::Post,
+                path: "/x/{id}".into(),
+            },
             arguments: vec![
                 Argument {
                     name: "id".into(),

@@ -7,15 +7,13 @@
 //! URL builder and body arguments go into a JSON object, so no value is ever
 //! spliced into a request as text.
 
-use std::time::Instant;
-
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde_json::{Map, Value};
 use tokio::sync::Semaphore;
 use url::Url;
 
 use super::Outcome;
-use crate::config::{HttpSource, Location, Tool};
+use crate::config::{HttpSource, Location, Method, Tool};
 use crate::tools::as_text;
 
 /// Everything but RFC 3986 unreserved characters is encoded in a segment.
@@ -48,27 +46,27 @@ impl HttpRuntime {
         })
     }
 
-    pub async fn call(&self, tool: &Tool, args: Option<&Map<String, Value>>) -> Outcome {
-        let started = Instant::now();
-        let outcome = match tokio::time::timeout(self.source.timeout, self.run(tool, args)).await {
+    pub async fn call(
+        &self,
+        tool: &Tool,
+        method: Method,
+        path: &str,
+        args: Option<&Map<String, Value>>,
+    ) -> Outcome {
+        match tokio::time::timeout(self.source.timeout, self.run(tool, method, path, args)).await {
             Ok(outcome) => outcome,
-            Err(_) => Outcome::error(format!(
-                "the request did not complete within {} ms",
-                self.source.timeout.as_millis()
-            )),
-        };
-        tracing::info!(
-            tool = %tool.name,
-            source = %tool.source,
-            is_error = outcome.is_error,
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            "tool call"
-        );
-        outcome
+            Err(_) => Outcome::timed_out(self.source.timeout),
+        }
     }
 
-    async fn run(&self, tool: &Tool, args: Option<&Map<String, Value>>) -> Outcome {
-        let url = match build_url(&self.source.base_url, tool, args) {
+    async fn run(
+        &self,
+        tool: &Tool,
+        method: Method,
+        path: &str,
+        args: Option<&Map<String, Value>>,
+    ) -> Outcome {
+        let url = match build_url(&self.source.base_url, path, tool, args) {
             Ok(u) => u,
             Err(e) => return Outcome::error(e),
         };
@@ -76,7 +74,7 @@ impl HttpRuntime {
             return Outcome::error("the source is shutting down");
         };
 
-        let method = reqwest::Method::from_bytes(tool.method.as_str().as_bytes())
+        let method = reqwest::Method::from_bytes(method.as_str().as_bytes())
             .expect("configured methods are valid");
         let mut request = self.client.request(method, url);
         for h in &self.source.headers {
@@ -154,13 +152,14 @@ fn preview(text: &str, max: usize) -> &str {
 /// The URL a call goes to.
 pub fn build_url(
     base: &Url,
+    template: &str,
     tool: &Tool,
     args: Option<&Map<String, Value>>,
 ) -> Result<Url, String> {
     let get = |name: &str| args.and_then(|m| m.get(name)).filter(|v| !v.is_null());
 
     let mut path = String::new();
-    let mut rest = tool.path.as_str();
+    let mut rest = template;
     while let Some(open) = rest.find('{') {
         path.push_str(&rest[..open]);
         let close = open + rest[open..].find('}').expect("checked when loaded");
@@ -217,7 +216,7 @@ pub fn body(tool: &Tool, args: Option<&Map<String, Value>>) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{ArgType, Argument, Method};
+    use crate::config::{Action, ArgType, Argument};
     use serde_json::json;
 
     fn arg(name: &str, location: Location, required: bool) -> Argument {
@@ -235,14 +234,19 @@ mod tests {
             name: "t".into(),
             description: "d".into(),
             source: "s".into(),
-            method: Method::Post,
-            path: path.into(),
+            action: Action::Request {
+                method: Method::Post,
+                path: path.into(),
+            },
             arguments,
         }
     }
 
     fn url(base: &str, t: &Tool, args: Value) -> Result<String, String> {
-        build_url(&Url::parse(base).unwrap(), t, args.as_object()).map(|u| u.to_string())
+        let Action::Request { path, .. } = &t.action else {
+            panic!("{t:?}")
+        };
+        build_url(&Url::parse(base).unwrap(), path, t, args.as_object()).map(|u| u.to_string())
     }
 
     #[test]
