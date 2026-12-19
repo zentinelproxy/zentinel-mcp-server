@@ -239,7 +239,7 @@ fn check_refuses_a_credential_written_in_the_config() {
         ),
     )
     .unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_zentinel-mcp-server"))
+    let out = std::process::Command::new(server_bin())
         .arg("--config")
         .arg(&path)
         .arg("check")

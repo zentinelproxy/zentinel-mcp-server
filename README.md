@@ -243,6 +243,19 @@ Some tests need more, and are skipped without it:
 CI sets `ZENTINEL_REQUIRED` and `POSTGRES_REQUIRED`, which make these tests fail
 instead.
 
+### Releasing
+
+Set `version` in `Cargo.toml` (and `Cargo.lock`) in a pull request, then tag
+the merged commit with the same version:
+
+```bash
+git tag -a v0.1.0 -m "v0.1.0" && git push origin v0.1.0
+```
+
+The release workflow builds each platform, runs the integration tests against
+the packaged binary, and publishes only if every platform passes. The
+PostgreSQL tests run on Linux only.
+
 ## License
 
 Apache-2.0
