@@ -1,4 +1,4 @@
-// An MCP server with two tools over one HTTP API.
+// An MCP server with two tools over an HTTP API and one over a database.
 // Run it behind a Zentinel MCP route (see the README); check it with
 //   zentinel-mcp-server --config examples/zentinel-mcp-server.kdl check
 
@@ -31,4 +31,23 @@ tool "search_items" source="inventory-api" {
     method "GET"
     path "/items"
     argument "q" type="string" in="query" required=#true description="Words to search for in item names."
+}
+
+source "orders" type="sql" {
+    // postgres://mcp_reader:password@db.internal.example/shop
+    postgres env="ORDERS_DATABASE_URL"
+    timeout-ms 5000
+    max-rows 50
+    max-concurrent 4
+}
+
+tool "customer_orders" source="orders" {
+    description "A customer's orders, newest first, with their state and total. Returns at most 50."
+    query """
+        SELECT id, placed, state, total FROM orders
+        WHERE customer = :customer AND (:since::date IS NULL OR placed >= :since)
+        ORDER BY placed DESC
+        """
+    argument "customer" type="integer" required=#true description="The customer's number."
+    argument "since" type="string" description="Only orders placed on or after this day, as YYYY-MM-DD."
 }

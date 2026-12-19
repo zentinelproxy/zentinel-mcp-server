@@ -123,6 +123,11 @@ impl Server {
         })
     }
 
+    /// Have the databases behind the tools check their queries.
+    pub async fn verify(&self) -> anyhow::Result<()> {
+        self.sources.verify(self.tools.values()).await
+    }
+
     fn server_info(&self) -> Value {
         json!({ "name": self.name, "version": env!("CARGO_PKG_VERSION") })
     }

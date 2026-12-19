@@ -228,6 +228,64 @@ impl McpServer {
     }
 }
 
+/// Run `check` on `config`: whether it passed, and everything it printed.
+pub fn check(dir: &Path, config: &str, env: &[(&str, &str)]) -> (bool, String) {
+    let path = dir.join("check.kdl");
+    std::fs::write(&path, config).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_zentinel-mcp-server"))
+        .arg("--config")
+        .arg(&path)
+        .arg("check")
+        .env("NO_COLOR", "1")
+        .envs(env.iter().copied())
+        .output()
+        .unwrap();
+    let text = [out.stdout, out.stderr].concat();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&text).into_owned(),
+    )
+}
+
+/// The PostgreSQL the tests that need one run against, as a superuser.
+///
+/// `TEST_POSTGRES_URL` names it, on this machine. Without it these tests are
+/// skipped, or fail if `POSTGRES_REQUIRED` is set, as in CI.
+pub fn postgres_url() -> Option<String> {
+    match std::env::var("TEST_POSTGRES_URL") {
+        Ok(url) => Some(url),
+        Err(_) if std::env::var_os("POSTGRES_REQUIRED").is_some() => {
+            panic!("POSTGRES_REQUIRED is set but TEST_POSTGRES_URL is not")
+        }
+        Err(_) => {
+            eprintln!("skipped: set TEST_POSTGRES_URL to a PostgreSQL URL to run this test");
+            None
+        }
+    }
+}
+
+/// A connection for setting up and looking at the database, with the
+/// notifications sent to it.
+pub async fn postgres_admin(
+    url: &str,
+) -> (
+    tokio_postgres::Client,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
+) {
+    let (client, mut connection) = tokio_postgres::connect(url, tokio_postgres::NoTls)
+        .await
+        .expect("TEST_POSTGRES_URL");
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(Ok(message)) = std::future::poll_fn(|cx| connection.poll_message(cx)).await {
+            if let tokio_postgres::AsyncMessage::Notification(n) = message {
+                let _ = tx.send(n.payload().to_string());
+            }
+        }
+    });
+    (client, rx)
+}
+
 /// A free local port. Racy, as every such helper is; the Zentinel launcher
 /// retries on a new one if the port was taken meanwhile.
 pub fn free_port() -> u16 {

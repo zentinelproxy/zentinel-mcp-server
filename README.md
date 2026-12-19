@@ -33,9 +33,11 @@ MCP server lacks:
 - several servers multiplexed behind one endpoint, with name prefixes;
 - health checks and failover.
 
-> **Status:** first slice. The `http` source is implemented; `sql`
-> (PostgreSQL and SQLite, read-only named queries) is next. There is no
-> release yet: build from source.
+It serves two kinds of source: [`http`](#http-tools), where a tool is one
+request, and [`sql`](#sql-tools), where a tool is one read-only query on
+PostgreSQL or SQLite.
+
+> **Status:** there is no release yet: build from source.
 
 ## Build
 
@@ -45,8 +47,9 @@ cargo build --release
 ./target/release/zentinel-mcp-server --config zentinel-mcp-server.kdl
 ```
 
-`check` reads the configuration, resolves its secrets and exits; it fails on
-anything the server would refuse at startup.
+`check` reads the configuration, resolves its secrets, has each database check
+the queries written for it, and exits. It fails on anything the server would
+refuse at startup.
 
 ## Configuration
 
@@ -76,12 +79,12 @@ tool "get_item" source="inventory-api" {
 }
 ```
 
-A complete example is in [`examples/zentinel-mcp-server.kdl`](examples/zentinel-mcp-server.kdl).
+A complete example, with a `sql` source too, is in [`examples/zentinel-mcp-server.kdl`](examples/zentinel-mcp-server.kdl).
 
 **Unknown settings are refused.** A misspelt key is an error at startup, never
 a setting that silently keeps its default.
 
-### Tools
+### HTTP tools
 
 | Setting | |
 |---|---|
@@ -106,9 +109,70 @@ The backend's response body is returned to the model as text. A non-2xx
 status, a timeout, or a response over `max-response-bytes` is a tool error
 (`isError: true`) that says what happened.
 
+### SQL tools
+
+```kdl
+source "orders" type="sql" {
+    postgres env="ORDERS_DATABASE_URL"  // or: sqlite "orders.db"
+    timeout-ms 5000                 // per call, waiting for a slot included; default 10000
+    max-rows 50                     // longer results are cut off; default 100
+    max-response-bytes 262144       // larger results fail the call; default 1 MiB
+    max-concurrent 4                // calls in flight, and connections open; default 8
+}
+
+tool "customer_orders" source="orders" {
+    description "A customer's orders, newest first."
+    query """
+        SELECT id, placed, total FROM orders
+        WHERE customer = :customer AND (:since::date IS NULL OR placed >= :since)
+        ORDER BY placed DESC
+        """
+    argument "customer" type="integer" required=#true
+    argument "since" type="string" description="Only orders placed on or after this day, as YYYY-MM-DD."
+}
+```
+
+A tool is one `SELECT`, `WITH` or `VALUES` statement. Its `:name` parameters and
+its declared arguments must be the same set.
+
+- **Arguments are bound**, never put into the query's text. PostgreSQL gives
+  each parameter the type its place in the query calls for, so a string
+  argument can be compared with a `uuid` or `date` column.
+- **An argument left out is `NULL`.** A plain `column = :name` then matches
+  nothing, so an optional argument needs a condition like the one above. The
+  cast is there because `:since IS NULL` alone does not tell PostgreSQL a type.
+- **The database enforces read-only.** PostgreSQL queries run in a `READ ONLY`
+  transaction, and SQLite files are opened read-only. That does not limit what
+  a query can *read*, nor functions that act outside the transaction, so also
+  connect as a role that can read only what these tools need.
+- **A query that runs too long is stopped** at the database, not only given up
+  on.
+
+The model gets one JSON document, with rows as objects in the order of the
+query:
+
+```json
+{"rows":[{"id":7,"placed":"2026-02-01","total":12.50}],"truncated":false}
+```
+
+`truncated` is `true` when there were more than `max-rows`. A failed query is a
+tool error with the database's message, without its details and hints.
+
+Queries are checked by the database at startup, and a misspelt column stops the
+server. If PostgreSQL cannot be reached then, the server logs a warning and
+starts; calls fail until the database is back.
+
+**TLS.** A PostgreSQL connection to another machine is encrypted and the
+server's certificate is checked, as if the URL said `sslmode=require`. Only
+`sslmode=disable` in the URL turns that off. Connections to this machine are
+not encrypted unless the URL asks for it. Public certificate authorities are
+trusted by default; `ca-file "/path/ca.pem"` trusts the ones in the file
+instead.
+
 ### Credentials
 
-A header value may be written in the configuration only if the header is not
+A PostgreSQL connection URL holds a password, so it comes only from `env` or
+`file`. A header value may be written in the configuration only if the header is not
 a credential. `Authorization`, `Proxy-Authorization` and `Cookie` are refused,
 and so is any header whose name contains `token`, `key`, `secret`, `password`
 or `auth`. Credentials come from the environment or a file:
@@ -166,11 +230,18 @@ earlier revisions **2025-03-26**, **2025-06-18** and **2025-11-25**:
 
 ```bash
 cargo test
-ZENTINEL_BIN=/path/to/zentinel cargo test     # also run the tests behind Zentinel
 ```
 
-Without `ZENTINEL_BIN`, the tests that run behind Zentinel are skipped. CI
-sets `ZENTINEL_REQUIRED`, which makes them fail instead.
+Some tests need more, and are skipped without it:
+
+| Variable | |
+|---|---|
+| `ZENTINEL_BIN` | A Zentinel binary, for the tests that run behind it. |
+| `TEST_POSTGRES_URL` | A PostgreSQL on `localhost`, as a superuser. The tests make schemas of their own, named `mcp_*`. |
+| `TEST_POSTGRES_CA` | The authority that signed its certificate. `scripts/postgres-certificate.sh` makes both. |
+
+CI sets `ZENTINEL_REQUIRED` and `POSTGRES_REQUIRED`, which make these tests fail
+instead.
 
 ## License
 
