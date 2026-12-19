@@ -212,16 +212,23 @@ upstreams {
 }
 routes {
     route "inventory" {
-        matches { path "/mcp/inventory" }
+        matches { path "/mcp" }
         upstream "inventory-mcp"
         mcp {
-            tools { allow "get_item" "search_items" }
+            tools { allow "get_item" "customer_orders" }
         }
     }
 }
 ```
 
-The integration tests run exactly this: a forbidden tool is left out of
+The path is forwarded unchanged, so the route's path and the server's `path`
+must be the same.
+
+**The server does not authenticate its callers.** Anyone who can reach its port
+can call every tool, without any of the route's policy. Listen on a loopback
+address, or on a network that only Zentinel can reach.
+
+The integration tests run a setup like this: a forbidden tool is left out of
 `tools/list` and refused by Zentinel, and the tests check that it never
 reaches the backend.
 
