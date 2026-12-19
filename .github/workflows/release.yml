@@ -1,0 +1,182 @@
+name: Release
+
+# A release is one tag push:
+#
+#   git tag -a v0.1.0 -m "v0.1.0" && git push origin v0.1.0
+#
+# The tag must equal `version` in Cargo.toml; the workflow refuses otherwise.
+# Every platform is built from the tagged commit with the committed Cargo.lock.
+# The integration tests then run against the binary taken out of the finished
+# archive, behind a real Zentinel. Nothing is published unless every platform
+# passes. The assets are named as those of the Zentinel agents are:
+#
+#   zentinel-mcp-server-<version>-<os>-<arch>.tar.gz  (+ .sha256)
+#
+# Run by hand, or on a pull request that changes how releases are made, it
+# does everything but publish.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/**
+      - Cargo.toml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  # Never stop a release half way.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  BINARY_NAME: zentinel-mcp-server
+  # The Zentinel release the tests run behind. Bump with ci.yml.
+  ZENTINEL_RELEASE: "26.12_18"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  version:
+    name: Check tag against Cargo.toml
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+      - id: v
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "Cargo.toml version: $version"
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $version. Change Cargo.toml in a commit first and tag that commit."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build and test ${{ matrix.artifact }}
+    needs: version
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      TARGET: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Ubuntu 22.04 for its older glibc (2.35): a binary runs on the glibc
+          # it was built with or a newer one, and Debian 12 has 2.36.
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            artifact: linux-x86_64
+            zentinel: linux-amd64
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+            artifact: linux-aarch64
+            zentinel: linux-arm64
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            artifact: darwin-aarch64
+            zentinel: darwin-arm64
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --locked --target "$TARGET"
+
+      - name: Package
+        run: |
+          name="$BINARY_NAME-$VERSION-${{ matrix.artifact }}.tar.gz"
+          mkdir dist
+          tar -czf "dist/$name" -C "target/$TARGET/release" "$BINARY_NAME"
+          cd dist
+          shasum -a 256 "$name" | tee "$name.sha256"
+
+      - name: Unpack, and check the binary reports the release version
+        run: |
+          mkdir "$RUNNER_TEMP/shipped"
+          tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP/shipped"
+          bin="$RUNNER_TEMP/shipped/$BINARY_NAME"
+          out=$("$bin" --version)
+          echo "$out"
+          [ "$out" = "$BINARY_NAME $VERSION" ]
+          echo "MCP_SERVER_BIN=$bin" >> "$GITHUB_ENV"
+
+      - name: Download Zentinel ${{ env.ZENTINEL_RELEASE }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          asset="zentinel-$ZENTINEL_RELEASE-${{ matrix.zentinel }}.tar.gz"
+          mkdir "$RUNNER_TEMP/zentinel"
+          cd "$RUNNER_TEMP/zentinel"
+          gh release download "$ZENTINEL_RELEASE" --repo zentinelproxy/zentinel \
+            --pattern "$asset" --pattern "$asset.sha256"
+          shasum -a 256 -c "$asset.sha256"
+          tar -xzf "$asset"
+          ./zentinel --version
+          echo "ZENTINEL_BIN=$PWD/zentinel" >> "$GITHUB_ENV"
+          echo "ZENTINEL_REQUIRED=1" >> "$GITHUB_ENV"
+
+      - name: Start PostgreSQL with TLS
+        if: runner.os == 'Linux'
+        run: |
+          scripts/start-test-postgres.sh "$RUNNER_TEMP/tls" >> "$GITHUB_ENV"
+          echo "POSTGRES_REQUIRED=1" >> "$GITHUB_ENV"
+
+      # `--test '*'` is the integration tests, which start MCP_SERVER_BIN.
+      - name: Test the packaged binary
+        run: cargo test --locked --test '*'
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/*
+          retention-days: 7
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    needs: [version, build]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Check every asset is present and intact
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          cd artifacts
+          for p in linux-x86_64 linux-aarch64 darwin-aarch64; do
+            sha256sum -c "$BINARY_NAME-$VERSION-$p.tar.gz.sha256"
+          done
+
+      # Fails if a release for this tag already exists: a published release is
+      # never replaced in place.
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" artifacts/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes

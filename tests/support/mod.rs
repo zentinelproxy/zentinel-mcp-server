@@ -186,6 +186,14 @@ fn spawn_logged(mut command: Command, stream_stdout: bool) -> Process {
     Process { child, log }
 }
 
+/// The server to test: the one just built, or the one `MCP_SERVER_BIN` names,
+/// which is how the release workflow tests the binary it ships.
+pub fn server_bin() -> PathBuf {
+    std::env::var_os("MCP_SERVER_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_zentinel-mcp-server").into())
+}
+
 /// The MCP server, started on `config` with any `env` set.
 pub struct McpServer {
     pub process: Process,
@@ -196,7 +204,7 @@ impl McpServer {
     pub fn start(dir: &Path, config: &str, env: &[(&str, &str)]) -> McpServer {
         let path = dir.join("server.kdl");
         std::fs::write(&path, config).unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_zentinel-mcp-server"));
+        let mut command = Command::new(server_bin());
         command.arg("--config").arg(&path);
         for (k, v) in env {
             command.env(k, v);
@@ -232,7 +240,7 @@ impl McpServer {
 pub fn check(dir: &Path, config: &str, env: &[(&str, &str)]) -> (bool, String) {
     let path = dir.join("check.kdl");
     std::fs::write(&path, config).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_zentinel-mcp-server"))
+    let out = Command::new(server_bin())
         .arg("--config")
         .arg(&path)
         .arg("check")

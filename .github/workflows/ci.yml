@@ -74,24 +74,7 @@ jobs:
           echo "ZENTINEL_BIN=$bin" >> "$GITHUB_ENV"
       # The runner's own PostgreSQL, so that no image has to be pulled.
       - name: Start PostgreSQL with TLS
-        run: |
-          mkdir "$RUNNER_TEMP/tls"
-          scripts/postgres-certificate.sh "$RUNNER_TEMP/tls"
-          for f in server.pem server.key; do
-            sudo install -o postgres -g postgres -m 600 "$RUNNER_TEMP/tls/$f" "/var/lib/postgresql/$f"
-          done
-          sudo systemctl start postgresql
-          pg_isready -t 30
-          for q in \
-            "ALTER USER postgres PASSWORD 'test'" \
-            "ALTER SYSTEM SET ssl_cert_file = '/var/lib/postgresql/server.pem'" \
-            "ALTER SYSTEM SET ssl_key_file = '/var/lib/postgresql/server.key'" \
-            "ALTER SYSTEM SET ssl = on" \
-            "SELECT pg_reload_conf()"; do
-            (cd / && sudo -u postgres psql -qtc "$q")
-          done
-          echo "TEST_POSTGRES_URL=postgres://postgres:test@localhost/postgres" >> "$GITHUB_ENV"
-          echo "TEST_POSTGRES_CA=$RUNNER_TEMP/tls/ca.pem" >> "$GITHUB_ENV"
+        run: scripts/start-test-postgres.sh "$RUNNER_TEMP/tls" >> "$GITHUB_ENV"
       - name: Test
         env:
           # Fail, rather than skip, the tests that need a database.
