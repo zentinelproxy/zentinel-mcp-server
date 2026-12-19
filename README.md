@@ -37,14 +37,31 @@ It serves two kinds of source: [`http`](#http-tools), where a tool is one
 request, and [`sql`](#sql-tools), where a tool is one read-only query on
 PostgreSQL or SQLite.
 
-> **Status:** there is no release yet: build from source.
+## Install
 
-## Build
+Binaries for Linux (x86_64 and aarch64, glibc 2.34 or newer) and macOS (Apple
+silicon) are on the
+[releases page](https://github.com/zentinelproxy/zentinel-mcp-server/releases):
 
 ```bash
-cargo build --release
-./target/release/zentinel-mcp-server --config zentinel-mcp-server.kdl check
-./target/release/zentinel-mcp-server --config zentinel-mcp-server.kdl
+name=zentinel-mcp-server-0.1.0-linux-x86_64.tar.gz
+url=https://github.com/zentinelproxy/zentinel-mcp-server/releases/download/v0.1.0
+curl -fsSLO "$url/$name" -O "$url/$name.sha256"
+shasum -a 256 -c "$name.sha256"
+tar -xzf "$name"
+```
+
+Or build it, with Rust and a C compiler (for SQLite):
+
+```bash
+cargo build --release --locked    # target/release/zentinel-mcp-server
+```
+
+Then check a configuration, and serve it:
+
+```bash
+zentinel-mcp-server --config zentinel-mcp-server.kdl check
+zentinel-mcp-server --config zentinel-mcp-server.kdl
 ```
 
 `check` reads the configuration, resolves its secrets, has each database check
