@@ -1,3 +1,12 @@
+<p align="center">
+  <a href="https://zentinelproxy.io">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/zentinelproxy/design/main/marks/readme/zentinel-mcp-server-dark.webp">
+      <img alt="Zentinel MCP server: Systems without MCP, served as MCP tools." src="https://raw.githubusercontent.com/zentinelproxy/design/main/marks/readme/zentinel-mcp-server-light.webp">
+    </picture>
+  </a>
+</p>
+
 <h3 align="center">Zentinel MCP server</h3>
 
 <p align="center">Serves systems that do not speak MCP as MCP tools, declared one by one in KDL, built to run behind a Zentinel MCP route.</p>
